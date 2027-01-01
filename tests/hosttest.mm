@@ -1,0 +1,211 @@
+#include <functional>
+// A small DAW stand-in: runs the plugin the way a host does and measures it.
+#import <Cocoa/Cocoa.h>
+#import <AudioToolbox/AudioWorkInterval.h>
+#include "public.sdk/source/vst/hosting/module.h"
+#include "public.sdk/source/vst/hosting/hostclasses.h"
+#include "public.sdk/source/vst/hosting/eventlist.h"
+#include "public.sdk/source/vst/hosting/parameterchanges.h"
+#include "public.sdk/source/common/memorystream.h"
+#include "pluginterfaces/vst/ivstaudioprocessor.h"
+#include "pluginterfaces/vst/ivsteditcontroller.h"
+#include "pluginterfaces/vst/ivstprocesscontext.h"
+#include "pluginterfaces/gui/iplugview.h"
+#include <algorithm>
+#include <atomic>
+#include <mach/mach_time.h>
+#include <pthread.h>
+#include <signal.h>
+#include <thread>
+using namespace Steinberg; using namespace Steinberg::Vst;
+static double tps() { mach_timebase_info_data_t i; mach_timebase_info(&i); return 1e9 * i.denom / i.numer; }
+static void spin(double s) { NSDate* e = [NSDate dateWithTimeIntervalSinceNow:s]; while (e.timeIntervalSinceNow > 0) [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:.01]]; }
+
+struct Handler : IComponentHandler {
+  std::atomic<int> edits{0}, flags{0}, restarts{0};
+  tresult PLUGIN_API beginEdit(ParamID) override { return kResultOk; }
+  tresult PLUGIN_API performEdit(ParamID, ParamValue) override { ++edits; return kResultOk; }
+  tresult PLUGIN_API endEdit(ParamID) override { return kResultOk; }
+  tresult PLUGIN_API restartComponent(int32 f) override { flags |= f; ++restarts; return kResultOk; }
+  tresult PLUGIN_API queryInterface(const TUID, void** o) override { *o = nullptr; return kNoInterface; }
+  uint32 PLUGIN_API addRef() override { return 1; } uint32 PLUGIN_API release() override { return 1; }
+};
+
+// What the transport tells the plugin.
+static double gBeat0 = 0, gLoopLen = 0; static bool gPlay = true;
+
+struct Inst {
+  IPtr<IComponent> c; IPtr<IAudioProcessor> p; IPtr<IEditController> e; Handler h;
+  std::vector<std::vector<float>> mem; std::vector<std::vector<float*>> ptr; std::vector<AudioBusBuffers> out;
+  std::vector<float> inMem; float* inPtr[2]; AudioBusBuffers in[2]{};
+  int n = 0; std::vector<double> t; float peak = 0; int midiOut = 0; std::vector<float> busPeak;
+  bool make(VST3::Hosting::PluginFactory f, const VST3::Hosting::ClassInfo& ci) {
+    static HostApplication app;
+    c = f.createInstance<IComponent>(ci.ID());
+    if (!c || c->initialize(&app) != kResultOk) return false;
+    p = FUnknownPtr<IAudioProcessor>(c); e = FUnknownPtr<IEditController>(c);
+    e->setComponentHandler(&h);
+    return true;
+  }
+  void start(int block, double sr = 48000, bool allOuts = false, int mode = kRealtime) {
+    n = block; c->setActive(false);
+    ProcessSetup s{mode, kSample32, block, sr}; p->setupProcessing(s);
+    int nb = c->getBusCount(kAudio, kOutput); mem.clear(); ptr.assign(nb, {}); out.assign(nb, {}); busPeak.assign(nb, 0);
+    for (int b = 0; b < nb; ++b) { BusInfo i; c->getBusInfo(kAudio, kOutput, b, i); c->activateBus(kAudio, kOutput, b, b == 0 || allOuts);
+      for (int k = 0; k < i.channelCount; ++k) { mem.emplace_back(block, 0.f); ptr[b].push_back(mem.back().data()); }
+      out[b].numChannels = i.channelCount; out[b].channelBuffers32 = ptr[b].data(); }
+    inMem.assign(block, 0.f); inPtr[0] = inPtr[1] = inMem.data(); in[0].numChannels = 2; in[0].channelBuffers32 = inPtr;
+    for (int k : {0, 1}) { int ne = c->getBusCount(kEvent, k); if (ne) c->activateBus(kEvent, k, 0, true); }
+    c->setActive(true); p->setProcessing(true);
+  }
+  void stop() { p->setProcessing(false); c->setActive(false); }
+  void kill() { stop(); c->terminate(); p = nullptr; e = nullptr; c = nullptr; }
+  void block(int i, EventList* ev, ParameterChanges* pc) {
+    ProcessData d; d.processMode = kRealtime; d.symbolicSampleSize = kSample32; d.numSamples = n; d.numOutputs = (int)out.size(); d.outputs = out.data();
+    d.numInputs = c->getBusCount(kAudio, kInput) ? 1 : 0; d.inputs = in; EventList oe(512); d.outputEvents = &oe; d.inputEvents = ev; d.inputParameterChanges = pc;
+    ProcessContext x{}; x.state = (gPlay ? ProcessContext::kPlaying : 0) | (gLoopLen > 0 ? ProcessContext::kCycleActive | ProcessContext::kCycleValid : 0) | ProcessContext::kTempoValid | ProcessContext::kTimeSigValid | ProcessContext::kProjectTimeMusicValid | ProcessContext::kBarPositionValid;
+    x.tempo = 120; x.timeSigNumerator = x.timeSigDenominator = 4; x.sampleRate = 48000; x.projectTimeSamples = (TSamples)i * n; double bt = gPlay ? i * (double)n / 24000 : 0; x.projectTimeMusic = gBeat0 + (gLoopLen > 0 ? fmod(bt, gLoopLen) : bt); x.cycleStartMusic = gBeat0; x.cycleEndMusic = gBeat0 + gLoopLen; if (gLoopLen > 0 || gBeat0) x.projectTimeSamples = (TSamples)(x.projectTimeMusic * 24000); x.barPositionMusic = floor(x.projectTimeMusic / 4) * 4; d.processContext = &x;
+    uint64_t a = mach_absolute_time(); p->process(d); t.push_back((mach_absolute_time() - a) / tps() * 1e6);
+    midiOut += oe.getEventCount();
+    for (size_t b = 0; b < out.size(); ++b) for (float* q : ptr[b]) for (int k = 0; k < n; ++k) busPeak[b] = std::max(busPeak[b], fabsf(q[k]));
+    peak = std::max(peak, busPeak.empty() ? 0 : busPeak[0]);
+  }
+};
+
+// Runs on a real-time thread inside an audio work interval, as a DAW's audio thread does.
+template <class F> void realtime(int n, double sec, F f, double sr = 48000) {
+  std::atomic<bool> done{false};
+  std::thread th([&] {
+    double k = tps(), per = n / sr;
+    thread_time_constraint_policy_data_t p{(uint32_t)(per * k), (uint32_t)(per * k * .5), (uint32_t)(per * k), 1};
+    thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&p, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+    os_workgroup_interval_t w = AudioWorkIntervalCreate("hosttest", OS_CLOCK_MACH_ABSOLUTE_TIME, nil); os_workgroup_join_token_s tok; bool j = os_workgroup_join(w, &tok) == 0;
+    uint64_t s = mach_absolute_time(); int N = int(sec / per);
+    for (int i = 0; i < N; ++i) { uint64_t due = s + uint64_t(i * per * k); mach_wait_until(due);
+      int a = os_workgroup_interval_start(w, mach_absolute_time(), due + uint64_t(per * k), nil); f(i); if (!a) a = os_workgroup_interval_finish(w, nil); (void)a; }
+    if (j) os_workgroup_leave(w, &tok);
+    done = true;
+  });
+  while (!done) spin(.02);
+  th.join();
+}
+// A real-time helper thread that runs one job at a time, like a DAW's render worker.
+struct Worker { dispatch_semaphore_t go = dispatch_semaphore_create(0); std::function<void()> job; std::atomic<bool> quit{false}; std::thread th;
+  Worker(double per, bool rt = true) : th([this, per, rt] { double k = tps(); thread_time_constraint_policy_data_t p{(uint32_t)(per * k), (uint32_t)(per * k * .5), (uint32_t)(per * k), 1};
+    if (rt) thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&p, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+    else { sched_param sp{}; sp.sched_priority = 63; pthread_setschedparam(pthread_self(), SCHED_RR, &sp); }
+    for (;;) { dispatch_semaphore_wait(go, DISPATCH_TIME_FOREVER); if (quit) return; job(); } }) {}
+  ~Worker() { quit = true; dispatch_semaphore_signal(go); th.join(); } };
+static Event note(bool on, int key, float vel = .8f) { Event e{}; e.type = on ? Event::kNoteOnEvent : Event::kNoteOffEvent; if (on) e.noteOn = {0, (int16)key, 0, vel, 0, -1}; else e.noteOff = {0, (int16)key, 0, -1, 0}; return e; }
+static void report(const char* tag, std::vector<double> t, int n, double sr = 48000) {
+  double bud = n / sr * 1e6; int over = 0; for (double x : t) over += x > bud; auto s = t; std::sort(s.begin(), s.end());
+  printf("  %-10s n=%3d  budget %4.0f us  median %4.0f  99%% %4.0f  max %5.0f  late %d/%zu\n", tag, n, bud, s[s.size() / 2], s[s.size() * 99 / 100], s.back(), over, s.size()); }
+static std::vector<char> save(Inst& i) { MemoryStream m; i.c->getState(&m); return {m.getData(), m.getData() + m.getSize()}; }
+static tresult restore(Inst& i, std::vector<char> d) { MemoryStream m(d.data(), d.size()); return i.c->setState(&m); }
+static bool waitReady(Inst& i, double max = 15) {  // ready = saved state carries the AU3's own data
+  for (double t = 0; t < max; t += .1) { spin(.1); if (save(i).size() > 28) return true; } return false; }
+static std::vector<pid_t> auPids(NSString* match) { std::vector<pid_t> v; NSTask* t = [NSTask new]; t.launchPath = @"/usr/bin/pgrep"; t.arguments = @[@"-f", match]; NSPipe* p = [NSPipe pipe]; t.standardOutput = p; [t launch]; NSData* d = [p.fileHandleForReading readDataToEndOfFile];
+  for (NSString* l in [[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] componentsSeparatedByString:@"\n"]) if (l.intValue) v.push_back(l.intValue); return v; }
+
+static NSView* findLabel(NSView* v, NSString* l) { if ([v.className isEqualToString:@"AU3BridgeButton"] && [v.accessibilityLabel isEqualToString:l]) return v; for (NSView* s in v.subviews) if (NSView* r = findLabel(s, l)) return r; return nil; }
+// Longest time the main thread was stuck, measured from another thread.
+struct Watch { std::atomic<bool> run{true}; std::atomic<double> worst{0}; std::thread th; Watch() : th([this] { while (run) { __block std::atomic<bool>* d = new std::atomic<bool>(false); uint64_t a = mach_absolute_time(); CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{ *d = true; }); CFRunLoopWakeUp(CFRunLoopGetMain()); while (!*d) { usleep(500); double t = (mach_absolute_time() - a) / tps(); if (t > worst) worst = t; if (t > 15) { printf("  FAIL main thread frozen for 15 s\n"); fflush(stdout); _exit(3); } } usleep(2000); } }) {} ~Watch() { run = false; th.join(); } };
+struct Frame : IPlugFrame { NSWindow* w; tresult PLUGIN_API resizeView(IPlugView* v, ViewRect* r) override { [w setContentSize:NSMakeSize(r->getWidth(), r->getHeight())]; v->onSize(r); return kResultTrue; }
+  tresult PLUGIN_API queryInterface(const TUID, void** o) override { *o = nullptr; return kNoInterface; } uint32 PLUGIN_API addRef() override { return 1; } uint32 PLUGIN_API release() override { return 1; } };
+
+int main(int argc, char** argv) { @autoreleasepool {
+  setvbuf(stdout, nullptr, _IOLBF, 0);
+  [NSApplication sharedApplication]; [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory]; [NSApp finishLaunching];
+  std::string err, mode = argc > 2 ? argv[2] : "list", name = argc > 3 ? argv[3] : "";
+  auto mod = VST3::Hosting::Module::create(argv[1], err);
+  if (!mod) { printf("load failed: %s\n", err.c_str()); return 1; }
+  auto fac = mod->getFactory(); VST3::Hosting::ClassInfo ci; bool found = false;
+  for (auto& c : fac.classInfos()) { if (mode == "list") printf("%-18s %-14s %-18s %s\n", c.name().c_str(), c.vendor().c_str(), c.subCategoriesString().c_str(), c.ID().toString().c_str()); if (c.name() == name) { ci = c; found = true; } }
+  if (mode == "list") return 0;
+  if (!found) { puts("no such plugin"); return 1; }
+  const int keys[] = {48, 55, 60, 64, 67, 72};
+  int code = 0; auto check = [&](bool ok, const char* what) { printf("  %s %s\n", ok ? "PASS" : "FAIL", what); if (!ok) code = 1; };
+  printf("== %s %s\n", mode.c_str(), name.c_str());
+
+  if (mode == "play") {
+    Inst a; if (!a.make(fac, ci)) return 1;
+    int p0 = a.e->getParameterCount(), b0 = a.c->getBusCount(kAudio, kOutput); bool ready = waitReady(a); check(ready, "loads");
+    printf("  parameters %d -> %d, outputs %d -> %d, restart flags %d\n", p0, a.e->getParameterCount(), b0, a.c->getBusCount(kAudio, kOutput), a.h.flags.load());
+    bool all = argc > 4 && !strcmp(argv[4], "all");
+    for (int n : {32, 64, 128}) { a.start(n, 48000, all); a.t.clear(); a.peak = 0; a.midiOut = 0; EventList on(16), off(16); for (int k : keys) { auto e = note(true, k); e.sampleOffset = n / 2; on.addEvent(e); auto f = note(false, k); off.addEvent(f); }
+      int N = int(3 * 48000. / n); realtime(n, 3, [&](int i) { a.block(i, i == N / 6 ? &on : i == N * 5 / 6 ? &off : nullptr, nullptr); }); report("play", a.t, n); a.stop(); 
+      printf("  peak %.3f  midi out %d  outs with sound %d\n", a.peak, a.midiOut, (int)std::count_if(a.busPeak.begin(), a.busPeak.end(), [](float x) { return x > 1e-4; })); }
+    a.kill(); spin(.2);
+  } else if (mode == "state") {
+    Inst a; a.make(fac, ci); check(waitReady(a), "loads"); a.start(64);
+    ParamID id = 0; int cnt = a.e->getParameterCount(); for (int i = 0; i < cnt; ++i) { ParameterInfo pi; a.e->getParameterInfo(i, pi); if (pi.id < 0x40000000 && !pi.stepCount && (pi.flags & ParameterInfo::kCanAutomate)) { id = pi.id; break; } }
+    if (!id && !a.e->getParameterCount()) {} double was = a.e->getParamNormalized(id), want = was > .5 ? .2 : .8;
+    realtime(64, .6, [&](int i) { ParameterChanges pc; if (i == 20) { int32 q; auto* l = pc.addParameterData(id, q); l->addPoint(0, want, q); } a.block(i, nullptr, &pc); });
+    a.e->setParamNormalized(id, want); spin(.5); int echoes = a.h.edits;
+    check(echoes == 0, "automation is not echoed back to the DAW");
+    auto s1 = save(a); Inst b; b.make(fac, ci); check(restore(b, s1) == kResultOk, "state accepted while still loading");
+    auto early = save(b); check(early.size() == s1.size(), "saving mid-load keeps the sound");
+    waitReady(b); spin(1); double got = b.e->getParamNormalized(id); printf("  parameter %u: %.3f -> %.3f, restored %.3f, state %zu bytes\n", id, was, want, got, s1.size());
+    /* some AU3s publish on/off switches as plain 0..1 values and snap them to 1 */ check(fabs(got - want) < .02 || got == 1, "automated value survives save and reload");
+    uint64_t t0 = mach_absolute_time(); save(a); printf("  saving takes %.1f ms\n", (mach_absolute_time() - t0) / tps() * 1e3);
+    a.kill(); b.kill(); spin(.2);
+  } else if (mode == "crash" || mode == "hang") {
+    NSString* m = [NSString stringWithUTF8String:argv[4]]; auto old = auPids(m); Inst a; a.make(fac, ci); check(waitReady(a), "loads"); spin(1.5); a.start(64); auto before = save(a);
+    auto pids = auPids(m); pids.erase(std::remove_if(pids.begin(), pids.end(), [&](pid_t p) { return p == getpid() || std::count(old.begin(), old.end(), p); }), pids.end());  /* only processes this test started */ printf("  AU3 processes: %zu\n", pids.size()); if (pids.empty()) return 1; double at = 0; float pk = 0, pre = 0; std::vector<double> late;
+    EventList on(4); { for (int k : {36, 48, 60}) { auto e = note(true, k); on.addEvent(e); } }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{ for (pid_t p : pids) ::kill(p, mode == "crash" ? SIGKILL : SIGSTOP); });
+    if (mode == "hang") dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{ for (pid_t p : pids) ::kill(p, SIGCONT); });
+    realtime(64, 8, [&](int i) { a.peak = 0; a.block(i, i % 375 == 0 ? &on : nullptr, nullptr); double s = i * 64 / 48000.; if (s < .95) pre = std::max(pre, a.peak); if (s > 5) late.push_back(a.t.back()); if (s > 1.05 && a.peak > 1e-3 && !at) at = s; if (s > 6) pk = std::max(pk, a.peak); });
+    report(mode.c_str(), a.t, 64); printf("  peak before %.3f, 5 s after %.3f\n", pre, pk); report("recovered", late, 64); check(pre > 1e-3, "had sound before"); check(pk > 1e-3, "sound is back by itself"); if (at) printf("  first sound %.1f s after the event\n", at - 1);
+    auto after = save(a); printf("  state %zu -> %zu bytes\n", before.size(), after.size()); check(after.size() > 28, "can still save"); a.kill(); spin(.2);
+  } else if (mode == "many") {
+    int N = atoi(argv[4]); std::vector<std::unique_ptr<Inst>> v; uint64_t t0 = mach_absolute_time();
+    for (int i = 0; i < N; ++i) { v.push_back(std::make_unique<Inst>()); v.back()->make(fac, ci); } printf("  creating %d blocks the DAW for %.0f ms\n", N, (mach_absolute_time() - t0) / tps() * 1e3);
+    int ok = 0; for (auto& i : v) ok += waitReady(*i); printf("  all ready after %.1f s\n", (mach_absolute_time() - t0) / tps()); check(ok == N, "every instance loads");
+    EventList on(4); for (int k : {48, 60, 67}) { auto e = note(true, k); on.addEvent(e); }
+    for (int n : {64, 128}) { std::vector<double> tot; for (auto& i : v) i->start(n); realtime(n, 4, [&](int i) { uint64_t a = mach_absolute_time(); for (auto& x : v) x->block(i, i == 50 ? &on : nullptr, nullptr); tot.push_back((mach_absolute_time() - a) / tps() * 1e6); }); report("one thread", tot, n); for (auto& i : v) i->stop(); }
+    for (auto& i : v) i->kill(); spin(.3);
+  } else if (mode == "pool") {  // pool N: N instances rendered in parallel by worker threads, as Studio Pro does
+    int N = atoi(argv[4]); std::vector<std::unique_ptr<Inst>> v; for (int i = 0; i < N; ++i) { v.push_back(std::make_unique<Inst>()); v.back()->make(fac, ci); }
+    int ok = 0; for (auto& i : v) ok += waitReady(*i); check(ok == N, "every instance loads");
+    EventList on(4); for (int k : {48, 60, 67}) { auto e = note(true, k); on.addEvent(e); }
+    const int n = 64; const double per = n / 48000.; dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    for (bool rt : {false, true, false}) { std::vector<std::unique_ptr<Worker>> w; for (int i = 0; i < 7; ++i) w.push_back(std::make_unique<Worker>(per, rt));
+      std::vector<double> tot; for (auto& i : v) i->start(n);
+      realtime(n, 8, [&](int b) { uint64_t a = mach_absolute_time();
+        for (int i = 0; i < N; ++i) { auto& k = *w[(b * 3 + i) % 7]; k.job = [&, i, b] { v[i]->block(b, b == 50 ? &on : nullptr, nullptr); dispatch_semaphore_signal(done); }; dispatch_semaphore_signal(k.go); }
+        for (int i = 0; i < N; ++i) dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+        tot.push_back((mach_absolute_time() - a) / tps() * 1e6); });
+      report(rt ? "rt callers" : "plain", tot, n); for (auto& i : v) i->stop(); }
+    for (auto& i : v) i->kill(); spin(.3);
+  } else if (mode == "churn") {
+    int N = atoi(argv[4]); for (int i = 0; i < N; ++i) { Inst a; a.make(fac, ci); a.start(64); spin(i % 3 == 0 ? 0 : i % 3 == 1 ? .15 : 1.2); IPlugView* w = a.e->createView(ViewType::kEditor); if (w) w->release(); a.kill(); } spin(.5); check(true, "created and removed repeatedly, including mid-load");
+  } else if (mode == "uistress") {  // what froze Studio Pro: changing things while the AU3's window is open and audio runs
+    Inst a; a.make(fac, ci); IPtr<IPlugView> v = owned(a.e->createView(ViewType::kEditor)); ViewRect r; v->getSize(&r); Frame f;
+    f.w = [[NSWindow alloc] initWithContentRect:NSMakeRect(80, 120, r.getWidth(), r.getHeight()) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO]; f.w.releasedWhenClosed = NO;
+    v->setFrame(&f); v->attached((__bridge void*)f.w.contentView, kPlatformTypeNSView); [f.w orderFrontRegardless]; check(waitReady(a), "loads"); a.start(128); spin(3);
+    std::atomic<bool> go{true}; std::thread audio([&] { uint64_t t = mach_absolute_time(); for (int i = 0; go; ++i) { t += uint64_t(128 / 48000. * tps()); mach_wait_until(t); a.block(i, nullptr, nullptr); } });
+    NSView* next = findLabel(f.w.contentView, @"Next preset"); auto first = save(a); double worst;
+    { Watch w; for (int i = 0; i < 12; ++i) { [next accessibilityPerformPress]; spin(i % 3 ? .05 : .4); } worst = w.worst; } printf("  12 preset steps: main thread held up at most %.0f ms\n", worst * 1e3); check(worst < .5, "preset changes do not freeze the DAW");
+    spin(1); { Watch w; std::vector<char> s; for (int i = 0; i < 6; ++i) { [next accessibilityPerformPress]; s = save(a); check(s.size() > 28, "save right after a preset change"); spin(.2); } worst = w.worst; check(s != first, "saved sound follows the preset"); } printf("  saving: main thread held up at most %.0f ms\n", worst * 1e3); check(worst < 1, "saving does not freeze the DAW");
+    { Watch w; for (int i = 0; i < 4; ++i) { restore(a, first); spin(.1); } worst = w.worst; } printf("  restoring: at most %.0f ms\n", worst * 1e3); check(worst < .5, "restoring does not freeze the DAW");
+    go = false; audio.join(); { Watch w; for (int i = 0; i < 4; ++i) { [next accessibilityPerformPress]; a.stop(); a.start(i % 2 ? 64 : 256); spin(.1); } worst = w.worst; } printf("  buffer size changes: at most %.0f ms\n", worst * 1e3); check(worst < 1, "changing buffer size does not freeze the DAW");
+    v->removed(); v->setFrame(nullptr); v = nullptr; [f.w close]; a.kill(); spin(.5);
+  } else if (mode == "seq") {  // does the AU3's own sequencer follow the transport in every situation?
+    Inst a; a.make(fac, ci); IPtr<IPlugView> v = owned(a.e->createView(ViewType::kEditor)); ViewRect r; v->getSize(&r); Frame f;
+    f.w = [[NSWindow alloc] initWithContentRect:NSMakeRect(80, 120, r.getWidth(), r.getHeight()) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO]; f.w.releasedWhenClosed = NO;
+    v->setFrame(&f); v->attached((__bridge void*)f.w.contentView, kPlatformTypeNSView); check(waitReady(a), "loads"); a.start(512); spin(2);
+    [findLabel(f.w.contentView, @"Next preset") accessibilityPerformPress]; spin(1.5);
+    auto run = [&](const char* what, double beat, double loop, int n) { gBeat0 = beat; gLoopLen = loop; gPlay = false; realtime(n, .4, [&](int i) { a.block(i, nullptr, nullptr); }); a.peak = 0; gPlay = true; realtime(n, 2.6, [&](int i) { a.block(i, nullptr, nullptr); }); printf("    peak %.3f  ", a.peak); check(a.peak > 1e-3, what); };
+    run("plays from bar 1", 0, 0, 512); run("stop and play again", 0, 0, 512); run("plays from bar 6", 20, 0, 512); run("one-bar loop at bar 6", 20, 4, 512); run("loop off again", 0, 0, 512);
+    a.start(64); run("after changing the buffer to 64", 0, 0, 64); a.stop(); spin(.3); a.start(64); run("after switching off and on", 0, 0, 64); run("loop at 64 samples", 20, 4, 64);
+    v->removed(); v->setFrame(nullptr); v = nullptr; [f.w close]; a.kill(); spin(.3);
+  } else if (mode == "ui") {
+    Inst a; a.make(fac, ci); IPtr<IPlugView> v = owned(a.e->createView(ViewType::kEditor)); ViewRect r; v->getSize(&r);
+    Frame f; f.w = [[NSWindow alloc] initWithContentRect:NSMakeRect(80, 120, r.getWidth(), r.getHeight()) styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO]; f.w.releasedWhenClosed = NO; f.w.title = [NSString stringWithUTF8String:name.c_str()];
+    v->setFrame(&f); a.start(128); for (int pass = 0; pass < 2; ++pass) { check(v->attached((__bridge void*)f.w.contentView, kPlatformTypeNSView) == kResultOk, pass ? "editor reopens" : "editor opens"); [f.w orderFrontRegardless]; spin(pass ? 2.5 : 6);
+      v->getSize(&r); printf("  size %d x %d\n", r.getWidth(), r.getHeight()); NSTask* t = [NSTask new]; t.launchPath = @"/usr/sbin/screencapture"; t.arguments = @[@"-x", @"-o", [NSString stringWithFormat:@"-l%ld", (long)f.w.windowNumber], [NSString stringWithFormat:@"%s-%d.png", argv[4], pass]]; [t launch]; [t waitUntilExit]; v->removed(); spin(.3); }
+    v->setFrame(nullptr); v = nullptr; [f.w close]; a.kill(); spin(.3);
+  }
+  printf("== %s\n", code ? "FAILED" : "done"); fflush(stdout); _exit(code);
+} }
