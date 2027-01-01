@@ -109,7 +109,7 @@ static std::vector<pid_t> auPids(NSString* match) { std::vector<pid_t> v; NSTask
 
 static NSView* findLabel(NSView* v, NSString* l) { if ([v.className isEqualToString:@"AU3BridgeButton"] && [v.accessibilityLabel isEqualToString:l]) return v; for (NSView* s in v.subviews) if (NSView* r = findLabel(s, l)) return r; return nil; }
 // Longest time the main thread was stuck, measured from another thread.
-struct Watch { std::atomic<bool> run{true}; std::atomic<double> worst{0}; std::thread th; Watch() : th([this] { while (run) { __block std::atomic<bool>* d = new std::atomic<bool>(false); uint64_t a = mach_absolute_time(); CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{ *d = true; }); CFRunLoopWakeUp(CFRunLoopGetMain()); while (!*d) { usleep(500); double t = (mach_absolute_time() - a) / tps(); if (t > worst) worst = t; if (t > 15) { printf("  FAIL main thread frozen for 15 s\n"); fflush(stdout); _exit(3); } } usleep(2000); } }) {} ~Watch() { run = false; th.join(); } };
+struct Watch { std::atomic<bool> run{true}; std::atomic<double> worst{0}; std::thread th; Watch() : th([this] { while (run) { __block std::atomic<bool>* d = new std::atomic<bool>(false); uint64_t a = mach_absolute_time(); CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{ *d = true; }); CFRunLoopWakeUp(CFRunLoopGetMain()); while (!*d) { usleep(500); if (!run) return;  /* the main thread is waiting for us in ~Watch */ double t = (mach_absolute_time() - a) / tps(); if (t > worst) worst = t; if (t > 15) { printf("  FAIL main thread frozen for 15 s\n"); fflush(stdout); _exit(3); } } usleep(2000); } }) {} ~Watch() { run = false; th.join(); } };
 struct Frame : IPlugFrame { NSWindow* w; tresult PLUGIN_API resizeView(IPlugView* v, ViewRect* r) override { [w setContentSize:NSMakeSize(r->getWidth(), r->getHeight())]; v->onSize(r); return kResultTrue; }
   tresult PLUGIN_API queryInterface(const TUID, void** o) override { *o = nullptr; return kNoInterface; } uint32 PLUGIN_API addRef() override { return 1; } uint32 PLUGIN_API release() override { return 1; } };
 
@@ -178,6 +178,22 @@ int main(int argc, char** argv) { @autoreleasepool {
         tot.push_back((mach_absolute_time() - a) / tps() * 1e6); });
       report(rt ? "rt callers" : "plain", tot, n); for (auto& i : v) i->stop(); }
     for (auto& i : v) i->kill(); spin(.3);
+  } else if (mode == "fx") {  // exact check with our own test effect (tests/effect): out = gain * input delayed by 32 + sidechain
+    Inst a; a.make(fac, ci); check(waitReady(a), "loads"); spin(.5);
+    int ni = a.c->getBusCount(kAudio, kInput); printf("  inputs %d outputs %d parameters %d\n", ni, a.c->getBusCount(kAudio, kOutput), a.e->getParameterCount()); check(ni == 2, "has input and sidechain"); { ParameterInfo pi; a.e->getParameterInfo(0, pi); check(pi.flags & ParameterInfo::kIsBypass, "bypass is the first parameter"); }
+    ParamID gain = 0; for (int i = 0; i < a.e->getParameterCount(); ++i) { ParameterInfo pi; a.e->getParameterInfo(i, pi); if (pi.title[0] == 'G' && pi.title[1] == 'a') gain = pi.id; }
+    std::vector<float> x, sc, y; std::vector<double> t; float ib[2][2][512]; float* ip[2][2] = {{ib[0][0], ib[0][1]}, {ib[1][0], ib[1][1]}}; AudioBusBuffers ab[2]{}; for (int b : {0, 1}) { ab[b].numChannels = 2; ab[b].channelBuffers32 = ip[b]; }
+    auto run = [&](int n, double sec, bool side, ParamID id, double v) { x.clear(); sc.clear(); y.clear(); t.clear(); x.reserve(200000); sc.reserve(200000); y.reserve(200000); realtime(n, sec, [&](int i) {
+        for (int k = 0; k < n; ++k) { float u = (arc4random() % 2000) / 1000.f - 1, w = side ? (arc4random() % 2000) / 4000.f : 0; x.push_back(u); sc.push_back(w); for (int c : {0, 1}) { ib[0][c][k] = u; ib[1][c][k] = w; } }
+        ParameterChanges pc(1); if (i == 0) { int32 q, r; pc.addParameterData(id, q)->addPoint(0, v, r); }
+        ProcessData d; d.processMode = kRealtime; d.symbolicSampleSize = kSample32; d.numSamples = n; d.numInputs = 2; d.inputs = ab; d.numOutputs = 1; d.outputs = a.out.data(); d.inputParameterChanges = &pc;
+        uint64_t b = mach_absolute_time(); a.p->process(d); t.push_back((mach_absolute_time() - b) / tps() * 1e6); for (int k = 0; k < n; ++k) y.push_back(a.ptr[0][0][k]); }); };
+    auto err = [&](double g, bool side) { double e = 0; for (size_t i = 2000; i < y.size(); ++i) e = std::max(e, fabs(y[i] - (g * x[i - 32] + (side ? sc[i] : 0)))); return e; };
+    for (int n : {64, 512}) { for (int b : {0, 1}) a.c->activateBus(kAudio, kInput, b, true); a.start(n); spin(.2); printf("  block %d, latency %u\n", n, a.p->getLatencySamples()); check(a.p->getLatencySamples() == 32, "latency reported to the DAW");
+      run(n, 2, false, gain, .5); report("effect", t, n); check(err(.5, false) < 1e-5, "half volume, exact"); run(n, 1, false, gain, .8); check(err(.8, false) < 1e-5, "automated volume, exact");
+      run(n, 1, true, gain, .8); check(err(.8, true) < 1e-5, "sidechain, exact"); run(n, 1, true, 0x7f000000, 1); check(err(1, false) < 1e-5, "bypass is the dry signal, in time"); run(n, 1, false, 0x7f000000, 0); check(err(.8, false) < 1e-5, "bypass off again"); }
+    auto st = save(a); Inst b; b.make(fac, ci); waitReady(b); restore(b, st); spin(1); printf("  volume after reload %.3f\n", b.e->getParamNormalized(gain)); check(fabs(b.e->getParamNormalized(gain) - .8) < .01, "volume survives save and reload");
+    b.c->terminate(); b.p = nullptr; b.e = nullptr; b.c = nullptr; a.kill(); spin(.3);
   } else if (mode == "churn") {
     int N = atoi(argv[4]); for (int i = 0; i < N; ++i) { Inst a; a.make(fac, ci); a.start(64); spin(i % 3 == 0 ? 0 : i % 3 == 1 ? .15 : 1.2); IPlugView* w = a.e->createView(ViewType::kEditor); if (w) w->release(); a.kill(); } spin(.5); check(true, "created and removed repeatedly, including mid-load");
   } else if (mode == "uistress") {  // what froze Studio Pro: changing things while the AU3's window is open and audio runs
@@ -187,7 +203,7 @@ int main(int argc, char** argv) { @autoreleasepool {
     std::atomic<bool> go{true}; std::thread audio([&] { uint64_t t = mach_absolute_time(); for (int i = 0; go; ++i) { t += uint64_t(128 / 48000. * tps()); mach_wait_until(t); a.block(i, nullptr, nullptr); } });
     NSView* next = findLabel(f.w.contentView, @"Next preset"); auto first = save(a); double worst;
     { Watch w; for (int i = 0; i < 12; ++i) { [next accessibilityPerformPress]; spin(i % 3 ? .05 : .4); } worst = w.worst; } printf("  12 preset steps: main thread held up at most %.0f ms\n", worst * 1e3); check(worst < .5, "preset changes do not freeze the DAW");
-    spin(1); { Watch w; std::vector<char> s; for (int i = 0; i < 6; ++i) { [next accessibilityPerformPress]; s = save(a); check(s.size() > 28, "save right after a preset change"); spin(.2); } worst = w.worst; check(s != first, "saved sound follows the preset"); } printf("  saving: main thread held up at most %.0f ms\n", worst * 1e3); check(worst < 1, "saving does not freeze the DAW");
+    spin(1); { Watch w; std::vector<char> s; for (int i = 0; i < 6; ++i) { [next accessibilityPerformPress]; s = save(a); check(s.size() > 28, "save right after a preset change"); spin(.2); } worst = w.worst; if (next && !next.hidden) check(s != first, "saved sound follows the preset"); } printf("  saving: main thread held up at most %.0f ms\n", worst * 1e3); check(worst < 1, "saving does not freeze the DAW");
     { Watch w; for (int i = 0; i < 4; ++i) { restore(a, first); spin(.1); } worst = w.worst; } printf("  restoring: at most %.0f ms\n", worst * 1e3); check(worst < .5, "restoring does not freeze the DAW");
     go = false; audio.join(); { Watch w; for (int i = 0; i < 4; ++i) { [next accessibilityPerformPress]; a.stop(); a.start(i % 2 ? 64 : 256); spin(.1); } worst = w.worst; } printf("  buffer size changes: at most %.0f ms\n", worst * 1e3); check(worst < 1, "changing buffer size does not freeze the DAW");
     v->removed(); v->setFrame(nullptr); v = nullptr; [f.w close]; a.kill(); spin(.5);

@@ -92,11 +92,12 @@ private:
 
 void Plugin::buildParams() {
   parameters.removeAll();
-  for (auto& m : meta.params) parameters.addParameter(new AUParam(m));
+  // Bypass comes first: Studio Pro remembers its position and would take another parameter for it once an AU3 is chosen.
   if (isEffect()) {
     parameters.addParameter(STR16("Bypass"), nullptr, 1, bypassed ? 1 : 0, ParameterInfo::kCanAutomate | ParameterInfo::kIsBypass, kBypassId);
     parameters.getParameter(kBypassId)->setNormalized(bypassed ? 1 : 0);
   }
+  for (auto& m : meta.params) parameters.addParameter(new AUParam(m));
   if (takesMidi())  // VST3 delivers controllers, pitch bend and pressure as parameters
     for (int ch = 0; ch < 16; ++ch)
       for (uint32_t c = 0; c < kMidiPer; ++c) {

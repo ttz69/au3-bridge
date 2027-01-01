@@ -20,7 +20,8 @@ Needs Apple's command line tools (`xcode-select --install`). Installs to `~/Libr
 3. AU3 loading is asynchronous: macOS completes it on the main run loop, so waiting there deadlocks.
 4. The transport and MIDI-out connections are handed over again before every audio start; AU3s drop them on restart.
 5. Every output bus is marked `kMain`; Studio Pro silently refuses to switch on `kAux` outputs.
-6. Saving always writes something usable: the live state, else the last known one, also if the AU3 is missing or crashed.
+6. Bypass is always the first parameter; Studio Pro remembers it by position.
+7. Saving always writes something usable: the live state, else the last known one, also if the AU3 is missing or crashed.
 
 ## Tests
 
@@ -28,6 +29,7 @@ Needs Apple's command line tools (`xcode-select --install`). Installs to `~/Libr
     build/hosttest "build/AU3 Bridge.vst3" play|state|churn N|many N|uistress "Super J8"
     build/hosttest "build/AU3 Bridge.vst3" seq "Super 808"      # AU3 sequencer follows the transport
     build/hosttest "build/AU3 Bridge.vst3" pool "Super J8" 2   # parallel, not real-time callers, as in Studio Pro
+    tests/effect/build.sh && build/hosttest "build/AU3 Bridge.vst3" fx "Test Effect"   # exact effect check; "build.sh remove" cleans up
     build/hosttest "build/AU3 Bridge.vst3" crash "Super 808" "Super808 AU.appex"
     build/validator "build/AU3 Bridge.vst3"      # Steinberg's validator (build target: validator)
 

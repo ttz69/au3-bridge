@@ -200,8 +200,17 @@ tresult PLUGIN_API Editor::checkSizeConstraint(ViewRect* r) {
 void Editor::fit(double w, double h) {
   ViewRect r(0, 0, (int32)std::lround(w), (int32)std::lround(h + look::bar));
   if (r.getWidth() == rect.getWidth() && r.getHeight() == rect.getHeight()) return;
+  const bool smaller = r.getWidth() < rect.getWidth() || r.getHeight() < rect.getHeight();
   if (!plugFrame || plugFrame->resizeView(this, &r) != kResultTrue) return;
   onSize(&r);
+  if (!smaller) return;
+  // Studio Pro shrinks its contents but not its window on the first request.
+  IPtr<Editor> keep(this);
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 5), dispatch_get_main_queue(), ^{
+    if (!root || !plugin || !plugFrame) return;
+    ViewRect again = rect;
+    plugFrame->resizeView(keep, &again);
+  });
 }
 
 void Editor::fill() {
