@@ -52,5 +52,6 @@ std::vector<Entry> installed();           // AU3 only, sorted by maker then name
 bool find(const Desc&, Entry& out);
 Meta loadMeta(const Desc&, uint32_t version);
 void saveMeta(const Desc&, uint32_t version, const Meta&);
+void noticeChanges(const std::vector<Entry>&);  // makes DAWs rescan when the installed AU3s differ from last time
 
 } // namespace au3

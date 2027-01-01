@@ -1,0 +1,6 @@
+#!/bin/zsh
+# Runs as the user. Reads every installed AU3's layout, so DAWs see its outputs and parameters at once.
+"${0:A:h}/au3prime" >/dev/null 2>&1
+P="$2/AU3 Bridge.vst3"  # $2 is the folder the plugin went to
+touch "$P" "$P/Contents/MacOS/AU3 Bridge"  # DAWs rescan a plugin when its date changes
+exit 0

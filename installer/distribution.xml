@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+  <title>AU3 Bridge</title>
+  <options customize="never" require-scripts="false" hostArchitectures="arm64"/>
+  <domains enable_anywhere="false" enable_currentUserHome="true" enable_localSystem="false"/>
+  <allowed-os-versions><os-version min="13.5"/></allowed-os-versions>
+  <license file="license.txt" mime-type="text/plain"/>
+  <conclusion file="conclusion.txt" mime-type="text/plain"/>
+  <choices-outline><line choice="all"/></choices-outline>
+  <choice id="all" title="AU3 Bridge"><pkg-ref id="io.github.ttz69.au3bridge"/></choice>
+  <pkg-ref id="io.github.ttz69.au3bridge" version="VERSION">plugin.pkg</pkg-ref>
+</installer-gui-script>

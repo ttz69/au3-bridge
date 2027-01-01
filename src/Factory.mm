@@ -11,7 +11,9 @@ public:
   Factory() {
     list.push_back({Kind::AnyInstrument, {}, "AU3 Instrument", "AU3 Bridge"});
     list.push_back({Kind::AnyEffect, {}, "AU3 Effect", "AU3 Bridge"});
-    for (auto& e : installed()) list.push_back({Kind::Fixed, e.desc, e.name, e.maker});
+    auto all = installed();
+    for (auto& e : all) list.push_back({Kind::Fixed, e.desc, e.name, e.maker});
+    noticeChanges(all);
   }
   virtual ~Factory() = default;
   DECLARE_FUNKNOWN_METHODS

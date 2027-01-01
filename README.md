@@ -1,17 +1,34 @@
 # AU3 Bridge
 
-A VST3 plugin for Apple silicon Macs that runs AU3 plugins in DAWs without AU3 support, built for Fender Studio Pro 8.1.
+Use your AU3 plugins in DAWs that don't support AU3. AU3 Bridge is a VST3 plugin for Apple silicon Macs.
 
-- Every installed AU3 appears in the DAW under its own name.
-- **AU3 Instrument** and **AU3 Effect** are loaders that can hold any AU3, including ones added since the last plugin scan.
+- Every installed AU3 appears in the DAW under its own name, with its own window, parameters, outputs and MIDI.
+- **AU3 Instrument** and **AU3 Effect** are loaders that can hold any AU3.
+- It adds no latency. An AU3 that crashes or hangs is replaced, with its sound, and your DAW keeps running.
 
-## Build and install
+Built for and tested with Fender Studio Pro 8.1. Other VST3 hosts should work but are untested.
+
+## Install
+
+1. Quit your DAW. Download the newest `AU3-Bridge-….pkg` from [Releases](https://github.com/ttz69/au3-bridge/releases).
+2. Open it. macOS says it can't check the file, because this free project has no paid Apple signature. Click **Done**, not Move to Trash.
+3. Open **System Settings > Privacy & Security**, scroll down to the message about AU3 Bridge, and click **Open Anyway**. Confirm with your password or Touch ID.
+4. Follow the installer. It installs for your user only. Then start your DAW.
+
+You only have to allow it once per download. Only do this if the file comes from this page; each release lists the file's SHA-256, which `shasum -a 256 <file>` shows for your copy. If you'd rather not allow it, [build it yourself](#build-it-yourself): that needs no exception.
+
+Needs an Apple silicon Mac with macOS 13.5 or newer, and a DAW that runs natively, not under Rosetta.
+
+**Added a new AU3 later?** Open its app once. AU3 Bridge notices it the next time your DAW uses AU3 Bridge, and lists it after the following restart. Until then, load it with AU3 Instrument or AU3 Effect.
+
+**Uninstall:** delete `AU3 Bridge.vst3` in `~/Library/Audio/Plug-Ins/VST3`, and `~/Library/Application Support/AU3 Bridge`.
+
+## Build it yourself
 
     ./setup.sh      # once: fetches the VST3 SDK and CMake into third_party
-    ./install.sh
+    ./install.sh    # builds and installs; quit the DAW first
 
-Needs Apple's command line tools (`xcode-select --install`). Installs to `~/Library/Audio/Plug-Ins/VST3`. Quit the DAW first. Run `./install.sh` again after adding an AU3 app, so the DAW lists it by name. To uninstall, delete `AU3 Bridge.vst3` there and
-`~/Library/Application Support/AU3 Bridge`.
+Needs Apple's command line tools (`xcode-select --install`).
 
 ## Design rules
 
@@ -23,6 +40,7 @@ Needs Apple's command line tools (`xcode-select --install`). Installs to `~/Libr
 6. Bypass is always the first parameter; Studio Pro remembers it by position.
 7. The DAW waits for a render at most one block (4 ms or more). A render touches only its own buffers (`Plugin::Live`), so a hung one can be left behind.
 8. Saving always writes something usable: the live state, else the last known one, also if the AU3 is missing or crashed.
+9. DAWs rescan a plugin only when its date changes. So the plugin updates its own date when the installed AU3s have changed (`noticeChanges`).
 
 ## Tests
 
@@ -42,3 +60,13 @@ Needs Apple's command line tools (`xcode-select --install`). Installs to `~/Libr
 - AudioKit's Super 606, 808 and 909 leak about 180 bytes per rendered block, also in a host without this bridge: some 420 MB an hour at 64 samples, 55 MB at 512. Restarting the DAW frees it.
 - J_NO Chorus v3 always lights "I" when its window opens, also without this bridge. Its restored sound is right.
 - No SysEx and no VST3 note expression. After a crash, edits from the last ~10 seconds can be lost.
+
+## Releasing
+
+Set the version in `resources/Info.plist`, then run `./release.sh`. It builds `build/release/AU3-Bridge-….pkg` and prints its SHA-256 for the release notes. `./release.sh --signed` signs and notarizes it with an Apple developer account.
+
+## Licence
+
+[MIT](LICENSE). Contains Steinberg's VST 3 SDK, also under the MIT licence. VST is a trademark of Steinberg Media Technologies GmbH.
+
+AU3 Bridge is not affiliated with Apple, AudioKit, Fender or Steinberg. Product names belong to their owners.

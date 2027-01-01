@@ -1,0 +1,5 @@
+AU3 Bridge is installed.
+
+Restart your DAW. Your AU3 plugins are listed under their own names. "AU3 Instrument" and "AU3 Effect" can load any AU3.
+
+Installed a new AU3 app later? Open that app once. AU3 Bridge notices it the next time your DAW uses AU3 Bridge, and lists it after the following restart. Until then, load it with "AU3 Instrument" or "AU3 Effect".

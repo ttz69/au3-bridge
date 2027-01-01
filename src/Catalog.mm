@@ -1,6 +1,8 @@
 #import <Foundation/Foundation.h>
 #include "Catalog.h"
 #include <algorithm>
+#include <dlfcn.h>
+#include <sys/time.h>
 
 namespace au3 {
 
@@ -113,6 +115,29 @@ void saveMeta(const Desc& d, uint32_t version, const Meta& m) {
     NSDictionary* p = @{@"format": @1, @"ins": buses(m.ins), @"outs": buses(m.outs), @"params": ps, @"uiW": @(m.uiW), @"uiH": @(m.uiH)};
     [[NSPropertyListSerialization dataWithPropertyList:p format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil]
         writeToURL:fileFor(d, version) atomically:YES];
+  }
+}
+
+// DAWs scan a plugin again only when its date changes, so a newly installed AU3 would never get listed.
+void noticeChanges(const std::vector<Entry>& now) {
+  @autoreleasepool {
+    Dl_info me{};
+    if (!dladdr((const void*)&noticeChanges, &me) || !me.dli_fname) return;
+    NSString* binary = [NSFileManager.defaultManager stringWithFileSystemRepresentation:me.dli_fname length:strlen(me.dli_fname)];
+    NSRange r = [binary rangeOfString:@".vst3/Contents/MacOS/" options:NSBackwardsSearch];
+    if (r.location == NSNotFound) return;
+    NSString* bundle = [binary substringToIndex:r.location + 5];
+    NSMutableArray* ids = [NSMutableArray array];
+    for (auto& e : now) [ids addObject:[NSString stringWithFormat:@"%08x-%08x-%08x %@", e.desc.type, e.desc.sub, e.desc.manu, S(e.name)]];
+    NSURL* file = [[fileFor({}, 0).URLByDeletingLastPathComponent URLByDeletingLastPathComponent] URLByAppendingPathComponent:@"listed.plist"];
+    NSDictionary* old = [NSDictionary dictionaryWithContentsOfURL:file error:nil];
+    NSArray* before = [old[bundle] isKindOfClass:NSArray.class] ? old[bundle] : nil;
+    if ([before isEqualToArray:ids]) return;
+    NSMutableDictionary* all = [NSMutableDictionary dictionaryWithDictionary:old ?: @{}];
+    all[bundle] = ids;
+    if (![all writeToURL:file error:nil] || !before) return;  // first run: the DAW is scanning right now
+    utimes(bundle.fileSystemRepresentation, nullptr);
+    utimes(binary.fileSystemRepresentation, nullptr);
   }
 }
 

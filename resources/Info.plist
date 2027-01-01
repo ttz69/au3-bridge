@@ -3,7 +3,7 @@
 <plist version="1.0"><dict>
 <key>CFBundleDevelopmentRegion</key><string>en</string>
 <key>CFBundleExecutable</key><string>AU3 Bridge</string>
-<key>CFBundleIdentifier</key><string>local.au3bridge.vst3</string>
+<key>CFBundleIdentifier</key><string>io.github.ttz69.au3bridge</string>
 <key>CFBundleName</key><string>AU3 Bridge</string>
 <key>CFBundlePackageType</key><string>BNDL</string>
 <key>CFBundleShortVersionString</key><string>1.0.0</string>
