@@ -2,6 +2,10 @@
 
 Use your AU3 plugins in DAWs that don't support AU3. AU3 Bridge is a VST3 plugin for Apple silicon Macs.
 
+### [⬇ Download for Mac](https://github.com/ttz69/au3-bridge/releases/latest)
+
+On that page, click the `.pkg` file under **Assets**. Then follow the [install steps](#install): macOS asks you to allow it once.
+
 - Every installed AU3 appears in the DAW under its own name, with its own window, parameters, outputs and MIDI.
 - **AU3 Instrument** and **AU3 Effect** are loaders that can hold any AU3.
 - It adds no latency. An AU3 that crashes or hangs is replaced, with its sound, and your DAW keeps running.
