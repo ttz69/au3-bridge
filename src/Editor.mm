@@ -151,6 +151,7 @@ Editor::Editor(Plugin* p) : plugin(p) {
   rect = ViewRect(0, 0, (int32)w, (int32)(h + look::bar));
 }
 Editor::~Editor() {
+  if (clicks) [NSEvent removeMonitor:clicks];
   if (plugin) { if (plugin->editor == this) plugin->editor = nullptr; plugin->release(); }
 }
 void Editor::pluginGone() {
@@ -172,11 +173,21 @@ tresult PLUGIN_API Editor::attached(void* parent, FIDString type) {
   root.next.tap = ^(NSView*) { stepPreset(1); };
   root.reload.tap = ^(NSView*) { reload(); };
   [(__bridge NSView*)parent addSubview:root];
+  // An AU3's interface ignores the click that activates its window. Activating the window just before makes that click count.
+  __weak AU3BridgeRootView* ours = root;
+  clicks = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown handler:^NSEvent*(NSEvent* e) {
+    AU3BridgeRootView* r = ours;
+    NSWindow* w = r.window;
+    if (r.hosted && w && e.window == w && !w.isKeyWindow && w.canBecomeKeyWindow && NSApp.isActive &&
+        NSPointInRect([r.hosted convertPoint:e.locationInWindow fromView:nil], r.hosted.bounds)) [w makeKeyWindow];
+    return e;
+  }];
   refresh(true);
   return CPluginView::attached(parent, type);
 }
 
 tresult PLUGIN_API Editor::removed() {
+  if (clicks) { [NSEvent removeMonitor:clicks]; clicks = nil; }
   [root.hosted removeFromSuperview];
   root.hosted = nil;
   for (AU3BridgeButton* b in @[root.name, root.action, root.preset, root.prev, root.next, root.reload]) b.tap = nil;

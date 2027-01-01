@@ -4,31 +4,33 @@
 // render to this thread and waits for it: same block, no added buffer.
 #import <AudioToolbox/AudioToolbox.h>
 #include <atomic>
+#include <memory>
 #include <thread>
 
 namespace au3 {
 
 class RenderThread {
 public:
-  explicit RenderThread(double sampleRate);
-  ~RenderThread();  // only while no run() is in progress
-  template <class F> void run(uint32_t frames, F& f) noexcept {
-    fn = [](void* p) { (*static_cast<F*>(p))(); };
-    ctx = &f;
-    n = frames;
-    dispatch_semaphore_signal(go);
-    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-  }
+  // `work` runs once per block. It and `keep` (whatever it touches) outlive this object if the AU3 never returns.
+  RenderThread(double sampleRate, void (*work)(void*), std::shared_ptr<void> keep);
+  ~RenderThread();  // main thread; leaves a hung thread behind instead of waiting for it
+  // Audio thread. True once the block is finished. False: the AU3 is late; do not call run() again until idle() is true.
+  bool run(uint32_t frames, double maxSeconds) noexcept;
+  bool idle() const noexcept { return core->finished.load(std::memory_order_acquire) == core->started.load(std::memory_order_relaxed); }
   static void refreshWorkgroup();  // main thread, now and then: looks up the group of the audio device in use
 
 private:
-  void loop();
-  dispatch_semaphore_t go = dispatch_semaphore_create(0), done = dispatch_semaphore_create(0);
-  void (*fn)(void*) = nullptr;
-  void* ctx = nullptr;
-  uint32_t n = 0;
-  const double rate;
-  std::atomic<bool> quit{false};
+  struct Core {
+    dispatch_semaphore_t go = dispatch_semaphore_create(0), done = dispatch_semaphore_create(0);
+    void (*work)(void*) = nullptr;
+    std::shared_ptr<void> keep;
+    uint32_t n = 0;
+    double rate = 48000;
+    std::atomic<uint64_t> started{0}, finished{0};  // blocks
+    std::atomic<bool> quit{false};
+  };
+  static void loop(Core&);
+  const std::shared_ptr<Core> core;
   std::thread thread;
 };
 

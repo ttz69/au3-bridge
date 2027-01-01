@@ -1,5 +1,8 @@
 #import <AVFoundation/AVFoundation.h>
 #include "Engine.h"
+#include <libproc.h>
+#include <signal.h>
+#import <objc/runtime.h>
 #include <algorithm>
 #include <cmath>
 #include <unordered_set>
@@ -88,6 +91,28 @@ static void connectHost(AUAudioUnit* unit, std::shared_ptr<Shared> sh) {  // on 
   };
 }
 
+// macOS has no public call for this. If a later version changes it, pid stays 0 and a hung AU3 waits for the user.
+static Engine::Process findProcess(AUAudioUnit* unit) {
+  auto object = [](id o, const char* name) -> id {
+    Ivar v = o ? class_getInstanceVariable(object_getClass(o), name) : nullptr;
+    const char* t = v ? ivar_getTypeEncoding(v) : nullptr;
+    return t && t[0] == '@' ? object_getIvar(o, v) : nil;
+  };
+  id c = object(unit, "_xpcConnection") ?: object(object(unit, "_strongInstance"), "_xpcConnection");
+  Engine::Process p;
+  if (![c isKindOfClass:NSXPCConnection.class]) return p;
+  p.pid = [(NSXPCConnection*)c processIdentifier];
+  char path[PROC_PIDPATHINFO_MAXSIZE] = "";
+  if (p.pid > 1 && proc_pidpath(p.pid, path, sizeof path) > 0 && strstr(path, ".appex/")) p.path = path; else p.pid = 0;
+  return p;
+}
+
+void Engine::end(const Process& p) {
+  char path[PROC_PIDPATHINFO_MAXSIZE] = "";
+  if (p.pid <= 1 || p.pid == getpid() || proc_pidpath(p.pid, path, sizeof path) <= 0 || p.path != path) return;  // already gone
+  kill(p.pid, SIGKILL);
+}
+
 void Engine::load(Callbacks c) {
   cb = std::move(c);
   std::weak_ptr<Engine> weak = shared_from_this();
@@ -103,6 +128,7 @@ void Engine::load(Callbacks c) {
         return;
       }
       self->au = unit;
+      self->process = findProcess(unit);
       auto sh = self->shared;
       const Desc desc = self->entry.desc;
       dispatch_async(self->q, ^{
@@ -240,6 +266,7 @@ std::shared_ptr<Engine::Prepared> Engine::prepare(double rate, uint32_t maxFrame
   auto r = std::make_shared<Prepared>();
   if (!au || dead) return r;
   AUAudioUnit* unit = au;
+  r->unit = unit;
   auto alloc = allocated;
   auto sh = shared;
   const bool inputs = !entry.desc.isInstrument();
@@ -393,8 +420,9 @@ void Engine::close() {
   tree = nil;
   AUAudioUnit* unit = au;
   au = nil;
-  // The last reference is dropped on the main thread, after any work still queued.
-  if (unit) dispatch_async(q, ^{ dispatch_async(dispatch_get_main_queue(), ^{ (void)unit.class; }); });
+  // The last reference is dropped on the main thread, after any work still queued. Apple's dealloc waits for the AU3's
+  // answer, so ask for one here first: a hung AU3 then only holds up this queue, until it answers or is gone.
+  if (unit) dispatch_async(q, ^{ readState(unit); dispatch_async(dispatch_get_main_queue(), ^{ (void)unit.class; }); });
 }
 
 } // namespace au3

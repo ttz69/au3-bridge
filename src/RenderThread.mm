@@ -6,6 +6,7 @@
 #include <os/lock.h>
 #include <os/workgroup.h>
 #include <pthread.h>
+#include <unistd.h>
 #include <vector>
 
 namespace au3 {
@@ -55,15 +56,37 @@ void RenderThread::refreshWorkgroup() {
   });
 }
 
-RenderThread::RenderThread(double r) : rate(r > 0 ? r : 48000), thread([this] { loop(); }) {}
-
-RenderThread::~RenderThread() {
-  quit = true;
-  dispatch_semaphore_signal(go);
-  thread.join();
+RenderThread::RenderThread(double rate, void (*work)(void*), std::shared_ptr<void> keep) : core(std::make_shared<Core>()) {
+  core->rate = rate > 0 ? rate : 48000;
+  core->work = work;
+  core->keep = std::move(keep);
+  thread = std::thread([c = core]() mutable {
+    loop(*c);
+    // The last reference to an AU3 is dropped on the main thread.
+    auto* last = new std::shared_ptr<Core>(std::move(c));
+    dispatch_async(dispatch_get_main_queue(), ^{ delete last; });
+  });
 }
 
-void RenderThread::loop() {
+RenderThread::~RenderThread() {
+  for (int i = 0; !idle() && i < 100; ++i) usleep(1000);  // merely slow?
+  const bool hung = !idle();
+  core->quit = true;
+  dispatch_semaphore_signal(core->go);
+  if (hung) thread.detach(); else thread.join();
+}
+
+bool RenderThread::run(uint32_t frames, double maxSeconds) noexcept {
+  Core& c = *core;
+  c.n = frames;
+  c.started.fetch_add(1, std::memory_order_relaxed);
+  dispatch_semaphore_signal(c.go);
+  const dispatch_time_t until = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(maxSeconds * NSEC_PER_SEC));
+  while (!dispatch_semaphore_wait(c.done, until)) if (idle()) return true;  // a signal may be left over from a late block
+  return idle();
+}
+
+void RenderThread::loop(Core& c) {
   pthread_setname_np("AU3 Bridge render");
   mach_timebase_info_data_t tb;
   mach_timebase_info(&tb);
@@ -77,11 +100,11 @@ void RenderThread::loop() {
   os_workgroup_t mine = nil;
   os_workgroup_join_token_s token;
   auto leave = [&] { if (mine) os_workgroup_leave(mine, &token); mine = nil; };
-  realtime(longest / rate);
+  realtime(longest / c.rate);
   for (;;) {
-    dispatch_semaphore_wait(go, DISPATCH_TIME_FOREVER);
-    if (quit) break;
-    if (n > longest) { longest = n; realtime(longest / rate); }
+    dispatch_semaphore_wait(c.go, DISPATCH_TIME_FOREVER);
+    if (c.quit) break;
+    if (c.n > longest) { longest = c.n; realtime(longest / c.rate); }
     if (const uint32_t v = groupVersion.load(std::memory_order_acquire); v != seen && os_unfair_lock_trylock(&groupLock)) {
       os_workgroup_t g = group;
       os_unfair_lock_unlock(&groupLock);
@@ -89,8 +112,9 @@ void RenderThread::loop() {
       leave();
       if (g && os_workgroup_join(g, &token) == 0) mine = g;
     }
-    fn(ctx);
-    dispatch_semaphore_signal(done);
+    c.work(c.keep.get());
+    c.finished.fetch_add(1, std::memory_order_release);
+    dispatch_semaphore_signal(c.done);
   }
   leave();  // a thread may not end while it is in a workgroup
 }

@@ -77,10 +77,23 @@ private:
   struct Ev { int32_t offset; uint32_t order; uint8_t what, len, b[3]; AUParameterAddress addr; float value; };
   struct Slot { uint32_t id; int index; double min, max; AUParameterAddress addr; };
   struct ABL8 { UInt32 n; AudioBuffer b[8]; };
+  struct Live {  // everything a render touches: it stays valid even if the AU3 hangs and is left behind
+    std::shared_ptr<Engine::Prepared> held;  // keeps the blocks alive
+    __unsafe_unretained AURenderBlock render = nil;
+    AURenderPullInputBlock pull = nil;
+    std::vector<uint32_t> inCh, outCh;
+    std::vector<std::vector<float>> in, out;
+    std::vector<uint8_t> want;   // per output: does the DAW use it?
+    std::vector<OSStatus> status;
+    AudioTimeStamp ts{};
+    uint32_t n = 0, maxFrames = 0;
+    void work() noexcept;
+  };
 
   void start();
   void onLoaded(NSString* err);
   void onDied();
+  void retry();
   void onParam(int, double, ParamEvent);
   void endGesture(int);
   void syncValues();
@@ -110,7 +123,9 @@ private:
   NSDictionary* lastState = nil;
   std::set<int> touched;            // changed since lastState was taken
   std::map<int, double> gestures;   // parameter index -> time of last movement (<0: AU3 holds it)
-  double lastDeath = -1e9, lastSnap = 0;
+  Engine::Process hung;             // the process that stopped answering
+  int hangTries = 0;                // restarts left to get past it
+  double lastDeath = -1e9, lastSnap = 0, loadStart = 0;
   bool active = false, syncQueued = false, snapQueued = false;
   double rate = 48000;
   int32_t maxFrames = 512;
@@ -122,7 +137,7 @@ private:
   // --- audio thread state, changed only while holding the gate ---
   Gate gate;
   Engine::RT rt;
-  std::shared_ptr<Engine::Prepared> held;  // keeps rt's blocks alive
+  std::shared_ptr<Live> live;
   Engine* rtEngine = nullptr;
   std::unique_ptr<RenderThread> renderThread;
   std::shared_ptr<Shared> rtShared;
@@ -130,17 +145,13 @@ private:
   std::unique_ptr<std::atomic<uint64_t>[]> hostMoved, uiHolds;
   std::vector<Ev> evs;
   size_t evCount = 0;
-  std::vector<uint32_t> outCh, inCh;
-  std::vector<std::vector<float>> inBuf;
-  std::vector<float> scratch;
   std::vector<float> dry;
   size_t dryPos = 0, dryLen = 0;
-  AURenderPullInputBlock pullRef = nil;
-  __unsafe_unretained AURenderPullInputBlock pull = nil;
   int64_t sampleTime = 0;
   bool wasPlaying = false;
   int badRenders = 0;
   std::atomic<bool> bypassed{false}, renderFailed{false};
+  std::atomic<uint64_t> lateSince{0};  // when the AU3 began to miss its time, 0 = in time
   std::atomic<float> cpu{0};
 };
 

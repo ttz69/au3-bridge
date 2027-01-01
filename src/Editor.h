@@ -27,5 +27,6 @@ private:
   void fit(double w, double h);
   Plugin* plugin;
   AU3BridgeRootView* root = nil;
+  id clicks = nil;  // event monitor, while attached
 };
 } // namespace au3

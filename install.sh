@@ -9,6 +9,8 @@ DEST="$HOME/Library/Audio/Plug-Ins/VST3"
 mkdir -p "$DEST"
 rm -rf "$DEST/AU3 Bridge.vst3"
 ditto "build/AU3 Bridge.vst3" "$DEST/AU3 Bridge.vst3"
+# DAWs rescan a plugin when its date changes; its list of AU3s can grow without a new build.
+touch "$DEST/AU3 Bridge.vst3" "$DEST/AU3 Bridge.vst3/Contents/MacOS/AU3 Bridge"
 codesign --verify "$DEST/AU3 Bridge.vst3"
 ./build/au3prime 2>/dev/null
-echo "Installed in $DEST. Rescan plugins in your DAW after adding new AU3 apps."
+echo "Installed in $DEST. Run this again after adding new AU3 apps, with your DAW closed."

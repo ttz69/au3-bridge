@@ -56,6 +56,7 @@ struct Inst {
       out[b].numChannels = i.channelCount; out[b].channelBuffers32 = ptr[b].data(); }
     inMem.assign(block, 0.f); inPtr[0] = inPtr[1] = inMem.data(); in[0].numChannels = 2; in[0].channelBuffers32 = inPtr;
     for (int k : {0, 1}) { int ne = c->getBusCount(kEvent, k); if (ne) c->activateBus(kEvent, k, 0, true); }
+    if (c->getBusCount(kAudio, kInput)) c->activateBus(kAudio, kInput, 0, true);
     c->setActive(true); p->setProcessing(true);
   }
   void stop() { p->setProcessing(false); c->setActive(false); }
@@ -109,6 +110,8 @@ static std::vector<pid_t> auPids(NSString* match) { std::vector<pid_t> v; NSTask
 
 static NSView* findLabel(NSView* v, NSString* l) { if ([v.className isEqualToString:@"AU3BridgeButton"] && [v.accessibilityLabel isEqualToString:l]) return v; for (NSView* s in v.subviews) if (NSView* r = findLabel(s, l)) return r; return nil; }
 // Longest time the main thread was stuck, measured from another thread.
+static std::string txt(const TChar* t) { std::string r; for (; *t; ++t) r += *t < 128 ? (char)*t : '?'; return r; }
+static const ParamID kFirstOwnId = 0x60000000;
 struct Watch { std::atomic<bool> run{true}; std::atomic<double> worst{0}; std::thread th; Watch() : th([this] { while (run) { __block std::atomic<bool>* d = new std::atomic<bool>(false); uint64_t a = mach_absolute_time(); CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{ *d = true; }); CFRunLoopWakeUp(CFRunLoopGetMain()); while (!*d) { usleep(500); if (!run) return;  /* the main thread is waiting for us in ~Watch */ double t = (mach_absolute_time() - a) / tps(); if (t > worst) worst = t; if (t > 15) { printf("  FAIL main thread frozen for 15 s\n"); fflush(stdout); _exit(3); } } usleep(2000); } }) {} ~Watch() { run = false; th.join(); } };
 struct Frame : IPlugFrame { NSWindow* w; tresult PLUGIN_API resizeView(IPlugView* v, ViewRect* r) override { [w setContentSize:NSMakeSize(r->getWidth(), r->getHeight())]; v->onSize(r); return kResultTrue; }
   tresult PLUGIN_API queryInterface(const TUID, void** o) override { *o = nullptr; return kNoInterface; } uint32 PLUGIN_API addRef() override { return 1; } uint32 PLUGIN_API release() override { return 1; } };
@@ -149,15 +152,33 @@ int main(int argc, char** argv) { @autoreleasepool {
     /* some AU3s publish on/off switches as plain 0..1 values and snap them to 1 */ check(fabs(got - want) < .02 || got == 1, "automated value survives save and reload");
     uint64_t t0 = mach_absolute_time(); save(a); printf("  saving takes %.1f ms\n", (mach_absolute_time() - t0) / tps() * 1e3);
     a.kill(); b.kill(); spin(.2);
-  } else if (mode == "crash" || mode == "hang") {
+  } else if (mode == "crash" || mode == "hang" || mode == "freeze") {  // hang: stops for 2 s; freeze: never answers again
     NSString* m = [NSString stringWithUTF8String:argv[4]]; auto old = auPids(m); Inst a; a.make(fac, ci); check(waitReady(a), "loads"); spin(1.5); a.start(64); auto before = save(a);
-    auto pids = auPids(m); pids.erase(std::remove_if(pids.begin(), pids.end(), [&](pid_t p) { return p == getpid() || std::count(old.begin(), old.end(), p); }), pids.end());  /* only processes this test started */ printf("  AU3 processes: %zu\n", pids.size()); if (pids.empty()) return 1; double at = 0; float pk = 0, pre = 0; std::vector<double> late;
+    auto pids = auPids(m); pids.erase(std::remove_if(pids.begin(), pids.end(), [&](pid_t p) { return p == getpid() || std::count(old.begin(), old.end(), p); }), pids.end());  /* only processes this test started */ printf("  AU3 processes: %zu\n", pids.size()); if (pids.empty()) return 1; double at = 0; bool quiet = false; float pk = 0, pre = 0; std::vector<double> late;
     EventList on(4); { for (int k : {36, 48, 60}) { auto e = note(true, k); on.addEvent(e); } }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{ for (pid_t p : pids) ::kill(p, mode == "crash" ? SIGKILL : SIGSTOP); });
+    if (mode == "freeze") dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{ for (pid_t p : pids) ::kill(p, SIGKILL); });  // never leave a stopped process behind
     if (mode == "hang") dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{ for (pid_t p : pids) ::kill(p, SIGCONT); });
-    realtime(64, 8, [&](int i) { a.peak = 0; a.block(i, i % 375 == 0 ? &on : nullptr, nullptr); double s = i * 64 / 48000.; if (s < .95) pre = std::max(pre, a.peak); if (s > 5) late.push_back(a.t.back()); if (s > 1.05 && a.peak > 1e-3 && !at) at = s; if (s > 6) pk = std::max(pk, a.peak); });
-    report(mode.c_str(), a.t, 64); printf("  peak before %.3f, 5 s after %.3f\n", pre, pk); report("recovered", late, 64); check(pre > 1e-3, "had sound before"); check(pk > 1e-3, "sound is back by itself"); if (at) printf("  first sound %.1f s after the event\n", at - 1);
+    double mainWorst; { Watch w;
+    realtime(64, 11, [&](int i) { a.peak = 0; std::fill(a.busPeak.begin(), a.busPeak.end(), 0.f); a.block(i, i % 375 == 0 ? &on : nullptr, nullptr); double s = i * 64 / 48000.; if (s < .95) pre = std::max(pre, a.peak); if (s > 5) late.push_back(a.t.back()); if (s > 1.05 && a.peak <= 1e-6) quiet = true; if (quiet && a.peak > 1e-3 && !at) at = s; if (s > 6) pk = std::max(pk, a.peak); }); mainWorst = w.worst; }
+    double worst = 0; for (double x : a.t) worst = std::max(worst, x); printf("  DAW audio held up at most %.1f ms, main thread %.0f ms\n", worst / 1e3, mainWorst * 1e3); check(worst < 12e3, "the DAW's audio goes on"); check(mainWorst < .5, "the DAW's window goes on");
+    report(mode.c_str(), a.t, 64); printf("  peak before %.3f, 5 s after %.3f\n", pre, pk); report("recovered", late, 64); check(pre > 1e-3, "had sound before"); check(pk > 1e-3, "sound is back by itself"); if (at) printf("  sound again %.1f s after the event\n", at - 1);
     auto after = save(a); printf("  state %zu -> %zu bytes\n", before.size(), after.size()); check(after.size() > 28, "can still save"); a.kill(); spin(.2);
+  } else if (mode == "shared") {  // shared "AU3" "AU3.appex" "other AU3": two copies with an open window hang for good, the other AU3 must play on
+    NSString* m = [NSString stringWithUTF8String:argv[4]]; auto old = auPids(m); Inst v[3]; VST3::Hosting::ClassInfo other = ci; for (auto& x : fac.classInfos()) if (x.name() == argv[5] && x.category() == kVstAudioEffectClass) other = x;
+    for (int i : {0, 1, 2}) { v[i].make(fac, i == 2 ? other : ci); check(waitReady(v[i]), "loads"); }
+    IPtr<IPlugView> w = owned(v[0].e->createView(ViewType::kEditor)); ViewRect r; w->getSize(&r); Frame f; f.w = [[NSWindow alloc] initWithContentRect:NSMakeRect(80, 120, r.getWidth(), r.getHeight()) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO]; f.w.releasedWhenClosed = NO;
+    w->setFrame(&f); w->attached((__bridge void*)f.w.contentView, kPlatformTypeNSView); [f.w orderFrontRegardless]; spin(3); for (auto& x : v) x.start(64);
+    auto pids = auPids(m); pids.erase(std::remove_if(pids.begin(), pids.end(), [&](pid_t p) { return p == getpid() || std::count(old.begin(), old.end(), p); }), pids.end()); printf("  processes shared by the two copies: %zu\n", pids.size());
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{ for (pid_t p : pids) ::kill(p, SIGSTOP); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{ for (pid_t p : pids) ::kill(p, SIGKILL); });
+    EventList on(4); for (int k : {36, 48, 60}) { auto e = note(true, k); on.addEvent(e); } float pre[3]{}, gap = 9, now[3]{}; double back[3]{}, worst = 0, mainWorst; bool quiet[2]{}; float second = 0;
+    { Watch wt; realtime(64, 20, [&](int i) { double s = i * 64 / 48000., sum = 0; for (int k : {0, 1, 2}) { auto& x = v[k]; std::fill(x.busPeak.begin(), x.busPeak.end(), 0.f); x.peak = 0; x.block(i, i % 375 == 0 ? &on : nullptr, nullptr); sum += x.t.back(); if (s < .95) pre[k] = std::max(pre[k], x.peak);
+        if (k < 2) { if (s > 1.05 && x.peak < 1e-6) quiet[k] = true; if (quiet[k] && x.peak > 1e-3 && !back[k]) back[k] = s - 1; } if (s > 18) now[k] = std::max(now[k], x.peak); }
+        second = std::max(second, v[2].peak); if (i % 750 == 749) { if (s > 1) gap = std::min(gap, second); second = 0; } worst = std::max(worst, sum); }); mainWorst = wt.worst; }
+    printf("  copies back after %.1f s and %.1f s; other AU3's quietest second %.3f; one block took at most %.1f ms; main thread %.0f ms\n", back[0], back[1], gap, worst / 1e3, mainWorst * 1e3);
+    check(pre[0] > 1e-3 && pre[1] > 1e-3 && pre[2] > 1e-3, "all had sound"); check(gap > 1e-3, "the other AU3 never goes silent"); check(now[0] > 1e-3 && now[1] > 1e-3, "both copies are back"); check(worst < 15e3, "the DAW's audio goes on"); check(mainWorst < .5, "the DAW's window goes on");
+    w->removed(); w = nullptr; for (auto& x : v) x.kill(); spin(.3);
   } else if (mode == "many") {
     int N = atoi(argv[4]); std::vector<std::unique_ptr<Inst>> v; uint64_t t0 = mach_absolute_time();
     for (int i = 0; i < N; ++i) { v.push_back(std::make_unique<Inst>()); v.back()->make(fac, ci); } printf("  creating %d blocks the DAW for %.0f ms\n", N, (mach_absolute_time() - t0) / tps() * 1e3);
@@ -194,6 +215,17 @@ int main(int argc, char** argv) { @autoreleasepool {
       run(n, 1, true, gain, .8); check(err(.8, true) < 1e-5, "sidechain, exact"); run(n, 1, true, 0x7f000000, 1); check(err(1, false) < 1e-5, "bypass is the dry signal, in time"); run(n, 1, false, 0x7f000000, 0); check(err(.8, false) < 1e-5, "bypass off again"); }
     auto st = save(a); Inst b; b.make(fac, ci); waitReady(b); restore(b, st); spin(1); printf("  volume after reload %.3f\n", b.e->getParamNormalized(gain)); check(fabs(b.e->getParamNormalized(gain) - .8) < .01, "volume survives save and reload");
     b.c->terminate(); b.p = nullptr; b.e = nullptr; b.c = nullptr; a.kill(); spin(.3);
+  } else if (mode == "wet") {  // any AU3 effect: does it change the sound, do its parameters work, is bypass the exact input?
+    Inst a; a.make(fac, ci); check(waitReady(a), "loads"); spin(.5); std::vector<ParameterInfo> ps; for (int i = 0; i < a.e->getParameterCount(); ++i) { ParameterInfo pi; a.e->getParameterInfo(i, pi); if (pi.id < kFirstOwnId && !(pi.flags & ParameterInfo::kIsReadOnly)) { ps.push_back(pi); String128 v; a.e->getParamStringByValue(pi.id, a.e->getParamNormalized(pi.id), v); printf("  parameter: %s = %s\n", txt(pi.title).c_str(), txt(v).c_str()); } }
+    std::vector<float> x, y; x.reserve(1 << 20); y.reserve(1 << 20); double phase = 0;
+    auto run = [&](double sec, ParamID id, double v) { x.clear(); y.clear(); a.t.clear(); int n = a.n; realtime(n, sec, [&](int i) { for (int k = 0; k < n; ++k) { phase += 220 / 48000.; a.inMem[k] = .3f * sinf(6.2831853f * float(phase - floor(phase))) + .1f * ((arc4random() % 2000) / 1000.f - 1); x.push_back(a.inMem[k]); }
+        ParameterChanges pc(1); if (i == 0 && id) { int32 q, r; pc.addParameterData(id, q)->addPoint(0, v, r); } a.block(i, nullptr, &pc); for (int k = 0; k < n; ++k) y.push_back(a.ptr[0][0][k]); }); };
+    auto rms = [&](const std::vector<float>& v) { double e = 0; for (float f : v) e += f * f; return sqrt(e / v.size()); };
+    auto diff = [&](int lat) { double e = 0; for (size_t i = lat + 9600; i < y.size(); ++i) e += pow(y[i] - x[i - lat], 2); return sqrt(e / (y.size() - lat - 9600)) / rms(x); };
+    for (int n : {32, 64, 512}) { a.start(n); spin(.2); int lat = a.p->getLatencySamples(); run(2, 0x7f000000, 0); report("effect", a.t, n); printf("  latency %d, level in %.3f out %.3f, changed by %.0f %%\n", lat, rms(x), rms(y), diff(lat) * 100); check(rms(y) > .01, "passes sound"); if (diff(lat) < .001) printf("  (unchanged at its default setting)\n");
+      run(1, 0x7f000000, 1); check(diff(lat) < 1e-5, "bypass is the exact input"); run(.5, 0x7f000000, 0); }
+    a.start(64); for (auto& pi : ps) { double was = a.e->getParamNormalized(pi.id); run(1, pi.id, 0); double d0 = diff(0), r0 = rms(y); run(1, pi.id, 1); double d1 = diff(0), r1 = rms(y); printf("  %s: lowest changes the sound by %.0f %% (level %.3f), highest by %.0f %% (level %.3f)\n", txt(pi.title).c_str(), d0 * 100, r0, d1 * 100, r1); run(.3, pi.id, was); }
+    a.kill(); spin(.2);
   } else if (mode == "churn") {
     int N = atoi(argv[4]); for (int i = 0; i < N; ++i) { Inst a; a.make(fac, ci); a.start(64); spin(i % 3 == 0 ? 0 : i % 3 == 1 ? .15 : 1.2); IPlugView* w = a.e->createView(ViewType::kEditor); if (w) w->release(); a.kill(); } spin(.5); check(true, "created and removed repeatedly, including mid-load");
   } else if (mode == "uistress") {  // what froze Studio Pro: changing things while the AU3's window is open and audio runs

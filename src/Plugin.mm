@@ -226,6 +226,7 @@ void Plugin::start() {
   }
   entry = e;
   status = Status::Loading;
+  loadStart = nowSec();
   engine = std::make_shared<Engine>(e);
   engine->meta.uiW = meta.uiW; engine->meta.uiH = meta.uiH;
   std::weak_ptr<Plugin*> w = alive;
@@ -245,13 +246,22 @@ void Plugin::start() {
   if (editor) editor->refresh(true);
 }
 
+// The next try, a moment later, because a process that was just ended needs that to disappear.
+void Plugin::retry() {
+  --hangTries;
+  loadStart = nowSec();
+  afterMain(0.5, &Plugin::start);
+}
+
 void Plugin::onLoaded(NSString* err) {
   if (err) {
+    if (hangTries > 0) { retry(); return; }
     error = err.UTF8String;
     status = Status::Failed;
     if (editor) editor->refresh(true);
     return;
   }
+  hangTries = 0;
   int32 flags = 0;
   bool buses = kind == Kind::Fixed && !meta.sameBuses(engine->meta);
   bool params = !meta.sameParams(engine->meta);
@@ -279,6 +289,7 @@ void Plugin::onLoaded(NSString* err) {
 
 void Plugin::onDied() {
   if (status != Status::Ready && status != Status::Loading) return;
+  if (status == Status::Loading && hangTries > 0) { retry(); return; }  // another copy ended the hung process
   NSLog(@"AU3 Bridge: %s stopped unexpectedly", entry.name.c_str());
   double t = nowSec();
   bool again = t - lastDeath > 60;  // one automatic restart; a repeat offender waits for the user
@@ -292,6 +303,20 @@ void Plugin::onDied() {
 void Plugin::tick() {
   if (active) RenderThread::refreshWorkgroup();
   if (renderFailed.exchange(false) && engine) { engine->dead = true; onDied(); }
+  if (status == Status::Loading && nowSec() - loadStart > 30) {  // if it does answer later, onLoaded still takes it
+    error = "The AU3 does not respond.";
+    status = Status::Failed;
+    if (editor) editor->refresh(true);
+  }
+  // Late once is a click. Late for seconds means it hangs: replace it, with its sound.
+  if (const uint64_t t = lateSince; t && renderThread && !renderThread->idle() && (mach_absolute_time() - t) / ticksPerSec() > 3) {
+    NSLog(@"AU3 Bridge: %s does not respond", entry.name.c_str());
+    if (engine) { engine->dead = true; hung = engine->process; }
+    hangTries = 2;
+    onDied();
+  }
+  // A new copy lands in the same process. If that hangs as a whole, it has to go.
+  if (status == Status::Loading && hangTries > 0 && nowSec() - loadStart > 3) { Engine::end(hung); retry(); }
   // AU3s do not announce edits such as sequencer steps, so while the window is open keep a recent copy for crash recovery.
   if (editor && nowSec() - lastSnap > 10) snapshotSoon();
   if (editor) editor->tick();
@@ -301,6 +326,7 @@ void Plugin::choose(const Desc& d) {
   if (!generic()) return;
   desc = d;
   lastState = nil;
+  hangTries = 0;
   touched.clear();
   meta = {};
   Entry e;
@@ -527,33 +553,39 @@ void Plugin::goLive(std::shared_ptr<Engine::Prepared> r) {
   if (!r || r->used) return;
   r->used = true;
   if (!r->ok || !active) return;
-  const int32_t mf = maxFrames;
-  std::vector<std::vector<float>> bufs;
-  for (uint32_t c : r->inCh) bufs.emplace_back((size_t)c * mf, 0.f);
-  std::vector<float> scr((size_t)8 * mf, 0.f);
-  const size_t dl = (size_t)std::lround(r->latency * rate);
-  std::vector<float> dr(dl * 2, 0.f);
-  auto th = offline ? nullptr : std::make_unique<RenderThread>(rate);  // an offline export may take as long as it likes
-  AURenderPullInputBlock pb = ^AUAudioUnitStatus(AudioUnitRenderActionFlags*, const AudioTimeStamp*, AUAudioFrameCount n, NSInteger bus, AudioBufferList* l) {
-    if (bus < 0 || bus >= (NSInteger)inBuf.size() || (int32_t)n > mf) return kAudioUnitErr_NoConnection;
-    for (UInt32 c = 0; c < l->mNumberBuffers; ++c) {
-      float* src = inBuf[bus].data() + (size_t)std::min(c, inCh[bus] - 1) * mf;
-      if (l->mBuffers[c].mData) memcpy(l->mBuffers[c].mData, src, n * sizeof(float));
-      else l->mBuffers[c].mData = src;
-      l->mBuffers[c].mDataByteSize = n * sizeof(float);
+  const uint32_t mf = (uint32_t)maxFrames;
+  auto l = std::make_shared<Live>();
+  l->held = r;
+  l->render = r->render;
+  l->inCh = r->inCh; l->outCh = r->outCh;
+  l->maxFrames = mf;
+  for (uint32_t c : l->inCh) l->in.emplace_back((size_t)c * mf, 0.f);
+  for (uint32_t c : l->outCh) l->out.emplace_back((size_t)c * mf, 0.f);
+  l->want.assign(l->outCh.size(), 0);
+  l->status.assign(l->outCh.size(), -1);
+  Live* q = l.get();  // not a shared_ptr: the block belongs to it
+  if (!l->inCh.empty()) l->pull = ^AUAudioUnitStatus(AudioUnitRenderActionFlags*, const AudioTimeStamp*, AUAudioFrameCount n, NSInteger bus, AudioBufferList* b) {
+    if (bus < 0 || bus >= (NSInteger)q->in.size() || n > mf) return kAudioUnitErr_NoConnection;
+    for (UInt32 c = 0; c < b->mNumberBuffers; ++c) {
+      float* src = q->in[bus].data() + (size_t)std::min(c, q->inCh[bus] - 1) * mf;
+      if (b->mBuffers[c].mData) memcpy(b->mBuffers[c].mData, src, n * sizeof(float));
+      else b->mBuffers[c].mData = src;
+      b->mBuffers[c].mDataByteSize = n * sizeof(float);
     }
     return noErr;
   };
+  const size_t dl = (size_t)std::lround(r->latency * rate);
+  std::vector<float> dr(dl * 2, 0.f);
+  // An offline export may take as long as it likes, so it renders directly.
+  auto th = offline ? nullptr : std::make_unique<RenderThread>(rate, [](void* x) { static_cast<Live*>(x)->work(); }, l);
   gate.enterFromMain();
-  held = r;
   rt.render = r->render; rt.midi = r->midi; rt.param = r->param;
-  inCh = r->inCh; outCh = r->outCh;
-  inBuf.swap(bufs); scratch.swap(scr); dry.swap(dr);
+  live.swap(l);
+  dry.swap(dr);
   dryLen = dl; dryPos = 0;
-  pullRef = pb;
-  if (inCh.empty()) pull = nil; else pull = pullRef;
   rtShared = engine->shared;
   badRenders = 0;
+  lateSince = 0;
   rtEngine = engine.get();
   renderThread.swap(th);
   gate.leave();
@@ -564,8 +596,8 @@ void Plugin::deactivateEngine() {
   gate.enterFromMain();
   rtEngine = nullptr;
   rt = {};
-  auto old = std::move(held);
-  held.reset();
+  lateSince = 0;
+  auto old = std::move(live);
   auto th = std::move(renderThread);
   gate.leave();
   th.reset();
@@ -664,6 +696,22 @@ void Plugin::emitMidi(ProcessData& d, int64_t start) noexcept {
   }
 }
 
+void Plugin::Live::work() noexcept {  // on the render thread
+  for (size_t b = 0; b < out.size(); ++b) {
+    status[b] = -1;
+    if (!want[b]) continue;
+    ABL8 l;
+    l.n = outCh[b];
+    for (uint32_t c = 0; c < l.n; ++c) l.b[c] = {1, (UInt32)(n * sizeof(float)), out[b].data() + (size_t)c * maxFrames};
+    AudioUnitRenderActionFlags f = 0;
+    status[b] = render(&f, &ts, n, (NSInteger)b, (AudioBufferList*)&l, pull);
+    for (uint32_t c = 0; status[b] == noErr && c < l.n; ++c) {
+      float* p = out[b].data() + (size_t)c * maxFrames;
+      if (l.b[c].mData && l.b[c].mData != p) memcpy(p, l.b[c].mData, n * sizeof(float));
+    }
+  }
+}
+
 tresult PLUGIN_API Plugin::process(ProcessData& d) {
   if (!gate.tryEnter()) { passOver(d); return kResultOk; }
   const uint64_t t0 = mach_absolute_time();
@@ -700,63 +748,67 @@ tresult PLUGIN_API Plugin::process(ProcessData& d) {
   }
 
   const size_t bytes = (size_t)n * sizeof(float);
-  for (size_t b = 0; b < inCh.size(); ++b)
-    for (uint32_t c = 0; c < inCh[b]; ++c) {
-      float* dst = inBuf[b].data() + (size_t)c * maxFrames;
-      const bool has = (int32)b < d.numInputs && d.inputs[b].numChannels > 0 && d.inputs[b].channelBuffers32;
-      const float* src = has ? d.inputs[b].channelBuffers32[std::min<int32>((int32)c, d.inputs[b].numChannels - 1)] : nullptr;
-      if (src) memcpy(dst, src, bytes); else memset(dst, 0, bytes);
-    }
-
-  AudioTimeStamp ts{};
-  ts.mSampleTime = (double)sampleTime;
-  ts.mHostTime = t0;
-  ts.mFlags = kAudioTimeStampSampleTimeValid | kAudioTimeStampHostTimeValid;
-  bool ok = true;
-  auto renderAll = [&] { for (int32 b = 0; b < d.numOutputs; ++b) {
-    auto& o = d.outputs[b];
-    if (!o.channelBuffers32 || o.numChannels <= 0) continue;
-    const bool wanted = b == 0 || (b < (int32)audioOutputs.size() && audioOutputs[b]->isActive());
-    OSStatus st = -1;
-    if (b < (int32)outCh.size() && wanted) {
-      ABL8 l;
-      l.n = outCh[b];
-      for (uint32_t c = 0; c < l.n; ++c) {
-        float* p = (int32)c < o.numChannels ? o.channelBuffers32[c] : nullptr;
-        l.b[c] = {1, (UInt32)bytes, p ? p : scratch.data() + (size_t)c * maxFrames};
+  Live& l = *live;
+  bool done = !renderThread || renderThread->idle();  // otherwise it is still busy with an earlier block
+  if (done) {
+    lateSince.store(0, std::memory_order_relaxed);
+    for (size_t b = 0; b < l.in.size(); ++b)
+      for (uint32_t c = 0; c < l.inCh[b]; ++c) {
+        float* dst = l.in[b].data() + (size_t)c * l.maxFrames;
+        const bool has = (int32)b < d.numInputs && d.inputs[b].numChannels > 0 && d.inputs[b].channelBuffers32;
+        const float* src = has ? d.inputs[b].channelBuffers32[std::min<int32>((int32)c, d.inputs[b].numChannels - 1)] : nullptr;
+        if (src) memcpy(dst, src, bytes); else memset(dst, 0, bytes);
       }
-      AudioUnitRenderActionFlags f = 0;
-      st = rt.render(&f, &ts, (AUAudioFrameCount)n, b, (AudioBufferList*)&l, pull);
-      if (st == noErr) {
-        for (int32 c = 0; c < o.numChannels; ++c) {
-          float* p = o.channelBuffers32[c];
-          const float* got = (const float*)l.b[std::min<uint32_t>((uint32_t)c, l.n - 1)].mData;
-          if (p && got && got != p) memcpy(p, got, bytes);
-        }
-        o.silenceFlags = 0;
-      } else if (b == 0) ok = false;
+    for (size_t b = 0; b < l.out.size(); ++b)
+      l.want[b] = (int32)b < d.numOutputs && d.outputs[b].channelBuffers32 && d.outputs[b].numChannels > 0 &&
+                  (b == 0 || (b < audioOutputs.size() && audioOutputs[b]->isActive()));
+    l.n = (uint32_t)n;
+    l.ts = {};
+    l.ts.mSampleTime = (double)sampleTime;
+    l.ts.mHostTime = t0;
+    l.ts.mFlags = kAudioTimeStampSampleTimeValid | kAudioTimeStampHostTimeValid;
+    // A block's own length is all the time there is; beyond that only this plugin goes silent, not the whole DAW.
+    if (!renderThread) l.work();
+    else if (!renderThread->run((uint32_t)n, std::clamp(maxFrames / rate, 0.004, 0.1))) {
+      done = false;
+      lateSince.store(mach_absolute_time(), std::memory_order_relaxed);
     }
-    if (st != noErr) {
-      for (int32 c = 0; c < o.numChannels; ++c) if (o.channelBuffers32[c]) memset(o.channelBuffers32[c], 0, bytes);
-      o.silenceFlags = (1ull << std::min(o.numChannels, 63)) - 1;
-    }
-  } };
-  if (renderThread) renderThread->run((uint32_t)n, renderAll); else renderAll();
+  }
   sampleTime += n;
   emitMidi(d, sampleTime - n);
 
-  if (isEffect() && !inBuf.empty() && d.numOutputs > 0 && d.outputs[0].channelBuffers32) {
-    const bool by = bypassed.load(std::memory_order_relaxed);
+  // Effects: the dry signal, delayed by the AU3's latency so that it stays in time. Used for bypass and while the AU3 is late.
+  const bool fx = isEffect() && !l.in.empty() && d.numOutputs > 0 && d.outputs[0].channelBuffers32;
+  const bool useDry = fx && (!done || bypassed.load(std::memory_order_relaxed));
+  if (fx && (useDry || dryLen)) {
     auto& o = d.outputs[0];
-    for (int32 i = 0; i < n && (by || dryLen); ++i) {  // dry signal delayed by the AU3's latency, so bypass stays in time
-      for (int32 c = 0; c < std::min(o.numChannels, 2); ++c) {
-        float x = inBuf[0][(size_t)std::min<int32>(c, (int32)inCh[0] - 1) * maxFrames + i];
-        if (dryLen) std::swap(x, dry[dryPos * 2 + c]);
-        if (by && o.channelBuffers32[c]) o.channelBuffers32[c][i] = x;
+    const int32 ins = d.numInputs > 0 && d.inputs[0].channelBuffers32 ? d.inputs[0].numChannels : 0;
+    for (int32 i = 0; i < n; ++i) {
+      float x[2];
+      for (int32 c = 0; c < 2; ++c) {  // read both first: the DAW may pass the same buffer as input and output
+        const float* src = ins > 0 ? d.inputs[0].channelBuffers32[std::min(c, ins - 1)] : nullptr;
+        x[c] = src ? src[i] : 0;
+        if (dryLen) std::swap(x[c], dry[dryPos * 2 + c]);
       }
+      if (useDry) for (int32 c = 0; c < std::min(o.numChannels, 2); ++c) if (o.channelBuffers32[c]) o.channelBuffers32[c][i] = x[c];
       if (dryLen && ++dryPos == dryLen) dryPos = 0;
     }
   }
+  for (int32 b = 0; b < d.numOutputs; ++b) {
+    auto& o = d.outputs[b];
+    if (!o.channelBuffers32 || o.numChannels <= 0) continue;
+    const bool good = done && b < (int32)l.out.size() && l.want[b] && l.status[b] == noErr;
+    const bool dryHere = b == 0 && useDry;
+    for (int32 c = dryHere ? 2 : 0; c < o.numChannels; ++c) {
+      float* p = o.channelBuffers32[c];
+      if (!p) continue;
+      if (good) memcpy(p, l.out[b].data() + (size_t)std::min<uint32_t>((uint32_t)c, l.outCh[b] - 1) * l.maxFrames, bytes);
+      else memset(p, 0, bytes);
+    }
+    o.silenceFlags = good || dryHere ? 0 : (1ull << std::min(o.numChannels, 63)) - 1;
+  }
+  if (!done) { gate.leave(); return kResultOk; }
+  const bool ok = l.out.empty() || !l.want[0] || l.status[0] == noErr;
   if (ok) badRenders = 0;
   else if (++badRenders == 50) renderFailed.store(true, std::memory_order_relaxed);
 

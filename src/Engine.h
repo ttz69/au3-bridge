@@ -63,6 +63,7 @@ public:
   };
   struct Prepared {
     bool ok = false, used = false;
+    AUAudioUnit* unit = nil;  // released only after a render in progress has returned: Apple's dealloc waits for that
     AURenderBlock render = nil;
     AUScheduleMIDIEventBlock midi = nil;
     AUScheduleParameterBlock param = nil;
@@ -94,6 +95,10 @@ public:
   void requestView(std::function<void(AUViewController*)> done);
   std::shared_ptr<Shared> shared = std::make_shared<Shared>();
   std::atomic<bool> dead{false};
+
+  struct Process { pid_t pid = 0; std::string path; };
+  Process process;            // where the AU3 runs; every copy of it in this DAW shares that process
+  static void end(const Process&);  // for a hung one only
 
 private:
   struct Layout { Meta meta; NSArray<AUParameter*>* params; AUParameterTree* tree; Info info; };
